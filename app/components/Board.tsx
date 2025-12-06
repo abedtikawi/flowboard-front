@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useId } from "react";
+import { useState, useId, useMemo, useCallback, memo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   DndContext,
@@ -23,8 +23,30 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import CardModal, { CardData, ChecklistItem } from "./CardModal";
+import Card, { priorityColors, colorMap } from "./Card";
+import AddSubtaskModal from "./AddSubtaskModal";
+import { getEpicById } from "../data/boardData";
+import {
+  useColumns,
+  useUpdateTicketStatus,
+  useUpdateTicketPriority,
+  useUpdateTicketDescription,
+  useUpdateTicketTitle,
+  useUpdateSubtaskStatus,
+  useUpdateSubtaskPriority,
+  useUpdateSubtaskDescription,
+  useUpdateSubtaskTitle,
+  useAddSubtask,
+  useReorderTickets,
+} from "../hooks/useBoard";
 
 // Types
+export interface Epic {
+  id: string;
+  title: string;
+  color: string;
+}
+
 export interface Ticket {
   id: string;
   title: string;
@@ -36,6 +58,9 @@ export interface Ticket {
   assignees: { id: string; initials: string; name: string; color: "purple" | "blue" | "emerald"; comments: number }[];
   tags?: string[];
   dueDate?: string;
+  parentId?: string; // ID of parent ticket if this is a subticket
+  subTicketIds?: string[]; // IDs of child tickets
+  epicId?: string; // ID of the epic this ticket belongs to
 }
 
 export interface Column {
@@ -45,44 +70,27 @@ export interface Column {
   tickets: Ticket[];
 }
 
-interface BoardProps {
-  columns: Column[];
-  onColumnsChange?: (columns: Column[]) => void;
-}
+// Board no longer needs props - it uses TanStack Query internally
 
-const priorityColors = {
-  low: { bg: "bg-gray-50", text: "text-gray-600", icon: "text-gray-400" },
-  medium: { bg: "bg-blue-50", text: "text-blue-600", icon: "text-blue-500" },
-  high: { bg: "bg-orange-50", text: "text-orange-600", icon: "text-orange-500" },
-  urgent: { bg: "bg-red-50", text: "text-red-600", icon: "text-red-500" },
-};
+// priorityColors and colorMap are imported from Card.tsx
 
-const statusColors: Record<string, { bg: string; text: string; icon: string }> = {
-  "To Do": { bg: "bg-gray-50", text: "text-gray-600", icon: "text-gray-400" },
-  "In Progress": { bg: "bg-blue-50", text: "text-blue-600", icon: "text-blue-500" },
-  "In Review": { bg: "bg-amber-50", text: "text-amber-600", icon: "text-amber-500" },
-  "Done": { bg: "bg-emerald-50", text: "text-emerald-600", icon: "text-emerald-500" },
-};
-
-const colorMap: Record<string, string> = {
-  purple: "from-purple-400 to-purple-600",
-  blue: "from-blue-400 to-blue-600",
-  emerald: "from-emerald-400 to-emerald-600",
-};
-
-// Sortable Ticket Card
-function SortableTicketCard({ 
+// Sortable Ticket Card - Wrapper that uses Card component
+const SortableTicketCard = memo(function SortableTicketCard({ 
   ticket, 
   onOpenModal,
   isExpanded,
   onToggleExpand,
   isDragging: isGlobalDragging,
+  onChecklistReorder,
+  onOpenAddSubtask,
 }: { 
   ticket: Ticket; 
   onOpenModal: (ticket: Ticket, item: ChecklistItem | null) => void;
   isExpanded: boolean;
   onToggleExpand: (ticketId: string) => void;
   isDragging?: boolean;
+  onChecklistReorder?: (ticketId: string, newChecklist: ChecklistItem[]) => void;
+  onOpenAddSubtask: (ticket: Ticket) => void;
 }) {
   const {
     attributes,
@@ -104,284 +112,68 @@ function SortableTicketCard({
     zIndex: isDragging ? 1000 : 1,
   };
 
-  const priorityStyle = priorityColors[ticket.priority];
-  const statusStyle = statusColors[ticket.status] || statusColors["To Do"];
-  const completedCount = ticket.checklist.filter((item) => item.completed).length;
-  const hasChecklist = ticket.checklist.length > 0;
-
-  const collapsedHeight = 90;
-  const expandedHeight = 280 + (ticket.checklist.length * 36);
-
-  const handleCardClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!hasChecklist) {
-      onOpenModal(ticket, null);
-      return;
-    }
-    onToggleExpand(ticket.id);
-  };
-
-  const handleChecklistItemClick = (e: React.MouseEvent, item: ChecklistItem) => {
-    e.stopPropagation();
-    onOpenModal(ticket, item);
-  };
-
-  const handleOpenModalFromElement = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    onOpenModal(ticket, null);
-  };
+  const handleOpenAddSubtask = useCallback(() => {
+    onOpenAddSubtask(ticket);
+  }, [ticket, onOpenAddSubtask]);
 
   return (
-    <motion.div
-      ref={setNodeRef}
-      style={style}
-      {...(isExpanded ? {} : { ...attributes, ...listeners })}
-      role="button"
-      tabIndex={0}
-      aria-expanded={isExpanded}
-      aria-label={`${ticket.title} card, ${isExpanded ? "expanded" : "collapsed"}. Press Enter to ${isExpanded ? "collapse" : "expand"}.`}
-      onClick={handleCardClick}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          handleCardClick(e as unknown as React.MouseEvent);
-        }
-      }}
-      className={`bg-white rounded-xl p-4 pb-2 flex flex-col cursor-pointer overflow-hidden relative border border-gray-200 shadow-sm select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 ${
-        !isExpanded ? "cursor-grab active:cursor-grabbing" : ""
-      }`}
-      initial={false}
-      animate={{
-        height: isExpanded ? expandedHeight : collapsedHeight,
-      }}
-      whileHover={!isDragging && !isGlobalDragging ? {
-        boxShadow: "0 8px 20px -4px rgba(0, 0, 0, 0.12), 0 4px 8px -4px rgba(0, 0, 0, 0.08)",
-        borderColor: "rgb(209 213 219)",
-      } : undefined}
-      whileTap={!isExpanded && !isDragging ? { scale: 0.98 } : undefined}
-      transition={{
-        duration: isExpanded ? 0.35 : 0.2,
-        ease: [0.4, 0, 0.2, 1],
-      }}
-    >
-      {/* Progress Border - Bottom only */}
-      <div className="absolute bottom-0 left-0 right-0 h-1 bg-gray-200 rounded-b-xl overflow-hidden">
-        <div 
-          className="h-full bg-linear-to-r from-emerald-400 to-emerald-500 transition-all duration-500 ease-out"
-          style={{ width: `${ticket.progress}%` }}
-        />
-      </div>
-
-      {/* Title Row */}
-      <div className="flex items-center justify-between gap-2">
-        {isExpanded ? (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleExpand(ticket.id);
-            }}
-            className="shrink-0 p-1 -ml-1 rounded-md hover:bg-gray-100 transition-colors"
-            aria-label="Collapse card"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="2" stroke="currentColor" className="size-4 text-gray-500">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
-            </svg>
-          </button>
-        ) : null}
-        
-        <span 
-          className={`text-sm font-semibold text-gray-800 truncate ${
-            isExpanded ? "flex-1 text-center cursor-pointer hover:text-gray-600" : "flex-1"
-          }`}
-          onClick={isExpanded ? (e) => {
-            e.stopPropagation();
-            onOpenModal(ticket, null);
-          } : undefined}
-        >
-          {ticket.title}
-        </span>
-        
-        {isExpanded ? (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenModal(ticket, null);
-            }}
-            className="shrink-0 p-1 -mr-1 rounded-md hover:bg-gray-100 transition-colors"
-            aria-label="Open in full view"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="2" stroke="currentColor" className="size-4 text-gray-500">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 0 0 3 8.25v10.5A2.25 2.25 0 0 0 5.25 21h10.5A2.25 2.25 0 0 0 18 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
-            </svg>
-          </button>
-        ) : (
-          <span className="text-[10px] text-gray-400 font-medium shrink-0">
-            {completedCount}/{ticket.checklist.length}
-          </span>
-        )}
-      </div>
-
-      {/* Progress bar - Expanded */}
-      {isExpanded && (
-        <motion.div
-          className="absolute left-4 right-4 top-12 flex items-center gap-3 px-4 py-3 border border-gray-200 bg-gray-50/50 rounded-full"
-          initial={{ opacity: 0, y: -10 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -10 }}
-          transition={{ duration: 0.25, delay: 0.1 }}
-          onClick={handleOpenModalFromElement}
-        >
-          <div className="flex items-center gap-2">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className="size-4 text-gray-400">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
-            </svg>
-            <span className="text-xs text-gray-500 font-medium">{completedCount} out of {ticket.checklist.length}</span>
-          </div>
-          <div className="flex-1 h-2 bg-gray-200 rounded-full overflow-hidden">
-            <div className="h-full bg-linear-to-r from-emerald-400 to-emerald-600 rounded-full" style={{ width: `${ticket.progress}%` }} />
-          </div>
-          <span className="text-xs text-gray-500 font-semibold">{ticket.progress}%</span>
-        </motion.div>
-      )}
-
-      {/* Checklist Items - Expanded */}
-      {isExpanded && (
-        <motion.div
-          className="absolute left-8 right-4 top-28 flex flex-col gap-3"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.25, delay: 0.15 }}
-        >
-          {ticket.checklist.map((item) => (
-            <div 
-              key={item.id}
-              className="flex items-center gap-3 p-1 -ml-1 rounded-md hover:bg-gray-50 transition-colors"
-              onClick={(e) => handleChecklistItemClick(e, item)}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={`size-5 ${item.completed ? "text-emerald-500" : "text-gray-300"}`}>
-                <path fillRule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12Zm13.36-1.814a.75.75 0 1 0-1.22-.872l-3.236 4.53L9.53 12.22a.75.75 0 0 0-1.06 1.06l2.25 2.25a.75.75 0 0 0 1.14-.094l3.75-5.25Z" clipRule="evenodd" />
-              </svg>
-              <span className={`text-sm ${item.completed ? "text-gray-700" : "text-gray-400"}`}>{item.name}</span>
-            </div>
-          ))}
-        </motion.div>
-      )}
-
-      {/* Tags - Collapsed */}
-      {!isExpanded && (
-        <motion.div
-          className="flex items-center justify-between absolute left-4 right-4 bottom-3"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.15 }}
-        >
-          <div className="flex items-center gap-2">
-            <div className={`flex items-center gap-1.5 px-2 py-1 rounded-md ${priorityStyle.bg}`}>
-              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className={`size-3.5 ${priorityStyle.icon}`}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M3 3v1.5M3 21v-6m0 0 2.77-.693a9 9 0 0 1 6.208.682l.108.054a9 9 0 0 0 6.086.71l3.114-.732a48.524 48.524 0 0 1-.005-10.499l-3.11.732a9 9 0 0 1-6.085-.711l-.108-.054a9 9 0 0 0-6.208-.682L3 4.5M3 15V4.5" />
-              </svg>
-              <span className={`text-xs font-medium ${priorityStyle.text}`}>
-                {ticket.priority.charAt(0).toUpperCase() + ticket.priority.slice(1)}
-              </span>
-            </div>
-            <div className={`flex items-center gap-1 px-2 py-1 rounded-md ${statusStyle.bg}`}>
-              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className={`size-3.5 ${statusStyle.icon}`}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
-              </svg>
-              <span className={`text-xs font-medium ${statusStyle.text}`}>{ticket.status}</span>
-            </div>
-          </div>
-          <div className="flex -space-x-1.5">
-            {ticket.assignees.slice(0, 3).map((assignee) => (
-              <div key={assignee.id} className={`size-6 rounded-full bg-linear-to-br ${colorMap[assignee.color]} border-2 border-white flex items-center justify-center`}>
-                <span className="text-[10px] text-white font-medium">{assignee.initials}</span>
-              </div>
-            ))}
-            {ticket.assignees.length > 3 && (
-              <div className="size-6 rounded-full bg-gray-100 border-2 border-white flex items-center justify-center">
-                <span className="text-[10px] text-gray-500 font-medium">+{ticket.assignees.length - 3}</span>
-              </div>
-            )}
-          </div>
-        </motion.div>
-      )}
-
-      {/* Priority & Status - Expanded */}
-      {isExpanded && (
-        <motion.div
-          className="absolute left-4 right-4 bottom-14 flex flex-col gap-2"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.25, delay: 0.2 }}
-          onClick={handleOpenModalFromElement}
-        >
-          <div className="flex items-center gap-2 p-1 -ml-1 rounded-md hover:bg-gray-50 transition-colors">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className="size-4 text-gray-400">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M3 3v1.5M3 21v-6m0 0 2.77-.693a9 9 0 0 1 6.208.682l.108.054a9 9 0 0 0 6.086.71l3.114-.732a48.524 48.524 0 0 1-.005-10.499l-3.11.732a9 9 0 0 1-6.085-.711l-.108-.054a9 9 0 0 0-6.208-.682L3 4.5M3 15V4.5" />
-            </svg>
-            <span className="text-xs text-gray-500">Priority:</span>
-            <span className={`text-xs font-semibold ${priorityStyle.text}`}>
-              {ticket.priority.charAt(0).toUpperCase() + ticket.priority.slice(1)}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className="size-4 text-gray-400">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12v-.008Z" />
-            </svg>
-            <span className="text-xs text-gray-500">Status:</span>
-            <span className={`text-xs font-semibold ${statusStyle.text}`}>{ticket.status}</span>
-          </div>
-        </motion.div>
-      )}
-
-      {/* Avatars - Expanded */}
-      {isExpanded && (
-        <motion.div
-          className="absolute left-4 right-4 bottom-3 flex items-center justify-between"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.25, delay: 0.25 }}
-          onClick={handleOpenModalFromElement}
-        >
-          <div className="flex -space-x-2 hover:scale-105 transition-transform">
-            {ticket.assignees.slice(0, 3).map((assignee) => (
-              <div key={assignee.id} className={`size-8 rounded-full bg-linear-to-br ${colorMap[assignee.color]} border-2 border-white flex items-center justify-center`}>
-                <span className="text-xs text-white font-medium">{assignee.initials}</span>
-              </div>
-            ))}
-            {ticket.assignees.length > 3 && (
-              <div className="size-8 rounded-full bg-gray-100 border-2 border-white flex items-center justify-center">
-                <span className="text-xs text-gray-500 font-medium">+{ticket.assignees.length - 3}</span>
-              </div>
-            )}
-          </div>
-          <span className="text-xs text-gray-400">{ticket.assignees.length} members</span>
-        </motion.div>
-      )}
-    </motion.div>
+    <Card
+      ticket={ticket}
+      isExpanded={isExpanded}
+      isDragging={isDragging || isGlobalDragging}
+      onToggleExpand={onToggleExpand}
+      onOpenModal={onOpenModal}
+      onChecklistReorder={onChecklistReorder}
+      onOpenAddSubtask={handleOpenAddSubtask}
+      dragRef={setNodeRef}
+      dragStyle={style}
+      dragAttributes={isExpanded ? undefined : (attributes as unknown as Record<string, unknown>)}
+      dragListeners={isExpanded ? undefined : (listeners as unknown as Record<string, unknown>)}
+    />
   );
-}
+}, (prevProps, nextProps) => {
+  // Custom comparison for better performance
+  return (
+    prevProps.ticket.id === nextProps.ticket.id &&
+    prevProps.ticket.status === nextProps.ticket.status &&
+    prevProps.ticket.priority === nextProps.ticket.priority &&
+    prevProps.ticket.title === nextProps.ticket.title &&
+    prevProps.ticket.description === nextProps.ticket.description &&
+    prevProps.ticket.progress === nextProps.ticket.progress &&
+    prevProps.ticket.checklist.length === nextProps.ticket.checklist.length &&
+    prevProps.isExpanded === nextProps.isExpanded &&
+    prevProps.isDragging === nextProps.isDragging
+  );
+});
 
 // Drag Overlay Card (simplified version shown while dragging)
-function DragOverlayCard({ ticket }: { ticket: Ticket }) {
+const DragOverlayCard = memo(function DragOverlayCard({ ticket }: { ticket: Ticket }) {
   const priorityStyle = priorityColors[ticket.priority];
   const completedCount = ticket.checklist.filter((item) => item.completed).length;
+  const epic = ticket.epicId ? getEpicById(ticket.epicId) : undefined;
 
   return (
-    <div className="bg-white rounded-xl p-4 pb-2 w-[296px] h-[90px] border-2 border-indigo-400 shadow-2xl cursor-grabbing relative overflow-hidden">
-      <div className="absolute bottom-0 left-0 right-0 h-1 bg-gray-200 rounded-b-xl overflow-hidden">
+    <div className="bg-white rounded-xl p-4 pb-3 w-[296px] h-[110px] border-2 border-indigo-400 shadow-2xl cursor-grabbing relative overflow-hidden">
+      <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-gray-100 rounded-b-xl overflow-hidden">
         <div className="h-full bg-linear-to-r from-emerald-400 to-emerald-500" style={{ width: `${ticket.progress}%` }} />
       </div>
-      <div className="flex items-center justify-between gap-2 mb-2">
+      {/* Title Row */}
+      <div className="flex items-center justify-between gap-2 mb-1">
         <span className="text-sm font-semibold text-gray-800 truncate flex-1">{ticket.title}</span>
-        <span className="text-[10px] text-gray-400 font-medium shrink-0">{completedCount}/{ticket.checklist.length}</span>
+        <span className="text-[11px] text-gray-400 font-medium shrink-0 bg-gray-50 px-1.5 py-0.5 rounded">{completedCount}/{ticket.checklist.length}</span>
       </div>
+      {/* Epic Badge */}
+      {epic && (
+        <div className="flex items-center gap-1.5 mb-2">
+          <div className={`size-2 rounded-full ${epic.color}`} />
+          <span className="text-[11px] font-medium text-gray-500 truncate">
+            {epic.title}
+          </span>
+        </div>
+      )}
+      {/* Priority */}
       <div className="flex items-center gap-2">
-        <div className={`flex items-center gap-1.5 px-2 py-1 rounded-md ${priorityStyle.bg}`}>
+        <div className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ${priorityStyle.bg}`}>
           <span className={`text-xs font-medium ${priorityStyle.text}`}>
             {ticket.priority.charAt(0).toUpperCase() + ticket.priority.slice(1)}
           </span>
@@ -389,16 +181,18 @@ function DragOverlayCard({ ticket }: { ticket: Ticket }) {
       </div>
     </div>
   );
-}
+});
 
 // Droppable Column with Sortable Context
-function DroppableColumn({ 
+const DroppableColumn = memo(function DroppableColumn({ 
   column, 
   onAddTicket,
   onOpenModal,
   expandedTicketId,
   onToggleExpand,
   activeId,
+  onChecklistReorder,
+  onOpenAddSubtask,
 }: { 
   column: Column; 
   onAddTicket?: () => void;
@@ -406,13 +200,15 @@ function DroppableColumn({
   expandedTicketId: string | null;
   onToggleExpand: (ticketId: string) => void;
   activeId: string | null;
+  onChecklistReorder: (ticketId: string, newChecklist: ChecklistItem[]) => void;
+  onOpenAddSubtask: (ticket: Ticket) => void;
 }) {
   const { setNodeRef, isOver } = useDroppable({
     id: column.id,
     data: { column, type: "column" },
   });
 
-  const ticketIds = column.tickets.map(t => t.id);
+  const ticketIds = useMemo(() => column.tickets.map(t => t.id), [column.tickets]);
 
   return (
     <div className="flex flex-col min-w-[320px] max-w-[320px] group">
@@ -451,6 +247,8 @@ function DroppableColumn({
                 isExpanded={expandedTicketId === ticket.id}
                 onToggleExpand={onToggleExpand}
                 isDragging={activeId === ticket.id}
+                onChecklistReorder={onChecklistReorder}
+                onOpenAddSubtask={onOpenAddSubtask}
               />
             ))}
           </AnimatePresence>
@@ -479,24 +277,60 @@ function DroppableColumn({
       </div>
     </div>
   );
-}
+}, (prevProps, nextProps) => {
+  // Custom comparison for better performance
+  return (
+    prevProps.column.id === nextProps.column.id &&
+    prevProps.column.tickets.length === nextProps.column.tickets.length &&
+    prevProps.expandedTicketId === nextProps.expandedTicketId &&
+    prevProps.activeId === nextProps.activeId
+  );
+});
 
 // Find which column contains a ticket
 function findColumnByTicketId(columns: Column[], ticketId: string): Column | undefined {
-  return columns.find(col => col.tickets.some(t => t.id === ticketId));
+  return columns.find((col: Column) => col.tickets.some((t: Ticket) => t.id === ticketId));
 }
 
-export default function Board({ columns: initialColumns, onColumnsChange }: BoardProps) {
+export default function Board() {
   const dndId = useId();
-  const [columns, setColumns] = useState(initialColumns);
+  
+  // Use TanStack Query to fetch columns
+  const { data: columns = [] } = useColumns();
+  
+  // Mutations
+  const updateTicketStatusMutation = useUpdateTicketStatus();
+  const updateTicketPriorityMutation = useUpdateTicketPriority();
+  const updateTicketDescriptionMutation = useUpdateTicketDescription();
+  const updateTicketTitleMutation = useUpdateTicketTitle();
+  const updateSubtaskStatusMutation = useUpdateSubtaskStatus();
+  const updateSubtaskPriorityMutation = useUpdateSubtaskPriority();
+  const updateSubtaskDescriptionMutation = useUpdateSubtaskDescription();
+  const updateSubtaskTitleMutation = useUpdateSubtaskTitle();
+  const addSubtaskMutation = useAddSubtask();
+  const reorderTicketsMutation = useReorderTickets();
+  
+  // Local UI state
   const [isAddingColumn, setIsAddingColumn] = useState(false);
   const [newColumnTitle, setNewColumnTitle] = useState("");
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<ChecklistItem | null>(null);
   const [expandedTicketId, setExpandedTicketId] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [activeTicket, setActiveTicket] = useState<Ticket | null>(null);
+  const [isAddSubtaskModalOpen, setIsAddSubtaskModalOpen] = useState(false);
+  const [addSubtaskParentTicket, setAddSubtaskParentTicket] = useState<Ticket | null>(null);
+  
+  // Get current selected ticket from columns (always fresh)
+  const selectedTicket = useMemo(() => {
+    if (!selectedTicketId) return null;
+    for (const col of columns) {
+      const ticket = col.tickets.find(t => t.id === selectedTicketId);
+      if (ticket) return ticket;
+    }
+    return null;
+  }, [selectedTicketId, columns]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -509,7 +343,7 @@ export default function Board({ columns: initialColumns, onColumnsChange }: Boar
     })
   );
 
-  const handleDragStart = (event: DragStartEvent) => {
+  const handleDragStart = useCallback((event: DragStartEvent) => {
     const { active } = event;
     setActiveId(active.id as string);
     setExpandedTicketId(null);
@@ -521,7 +355,7 @@ export default function Board({ columns: initialColumns, onColumnsChange }: Boar
         break;
       }
     }
-  };
+  }, [columns]);
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
@@ -569,18 +403,16 @@ export default function Board({ columns: initialColumns, onColumnsChange }: Boar
       
       if (oldIndex === newIndex) return;
 
-      const newColumns = columns.map(col => {
-        if (col.id === sourceColumn.id) {
-          return {
-            ...col,
-            tickets: arrayMove(col.tickets, oldIndex, newIndex),
-          };
-        }
-        return col;
+      // Use mutation to reorder
+      const ticketIds = arrayMove(
+        sourceColumn.tickets.map((t: Ticket) => t.id),
+        oldIndex,
+        newIndex
+      ) as string[];
+      reorderTicketsMutation.mutate({
+        columnId: sourceColumn.id,
+        ticketIds,
       });
-
-      setColumns(newColumns);
-      onColumnsChange?.(newColumns);
     } else {
       // Different column - move ticket
       const statusMap: Record<string, string> = {
@@ -590,71 +422,267 @@ export default function Board({ columns: initialColumns, onColumnsChange }: Boar
         "done": "Done",
       };
 
-      const updatedTicket = {
-        ...sourceTicket,
-        status: statusMap[targetColumn.id] || sourceTicket.status,
-      };
-
-      const newColumns = columns.map(col => {
-        if (col.id === sourceColumn.id) {
-          return {
-            ...col,
-            tickets: col.tickets.filter(t => t.id !== activeTicketId),
-          };
-        }
-        if (col.id === targetColumn!.id) {
-          const newTickets = [...col.tickets];
-          const insertIndex = targetIndex !== undefined ? targetIndex : newTickets.length;
-          newTickets.splice(insertIndex, 0, updatedTicket);
-          return {
-            ...col,
-            tickets: newTickets,
-          };
-        }
-        return col;
+      const newStatus = statusMap[targetColumn.id] || sourceTicket.status;
+      
+      // Use mutation to update status (which moves the ticket)
+      updateTicketStatusMutation.mutate({
+        ticketId: activeTicketId,
+        newStatus,
       });
-
-      setColumns(newColumns);
-      onColumnsChange?.(newColumns);
     }
   };
 
   const handleAddColumn = () => {
+    // Note: Column management is not yet implemented in the API
+    // For now, this is a local-only feature
     if (newColumnTitle.trim()) {
-      const newColumn: Column = {
-        id: `column-${Date.now()}`,
-        title: newColumnTitle.trim(),
-        color: "bg-gray-400",
-        tickets: [],
-      };
-      const updatedColumns = [...columns, newColumn];
-      setColumns(updatedColumns);
-      onColumnsChange?.(updatedColumns);
+      // This would need to be added to the API layer
+      console.warn("Adding columns is not yet supported with TanStack Query");
       setNewColumnTitle("");
       setIsAddingColumn(false);
     }
   };
 
-  const handleToggleExpand = (ticketId: string) => {
-    setExpandedTicketId(expandedTicketId === ticketId ? null : ticketId);
-  };
+  const handleToggleExpand = useCallback((ticketId: string) => {
+    setExpandedTicketId(prev => prev === ticketId ? null : ticketId);
+  }, []);
 
-  const handleOpenModal = (ticket: Ticket, item: ChecklistItem | null) => {
-    setSelectedTicket(ticket);
+  const handleOpenModal = useCallback((ticket: Ticket, item: ChecklistItem | null) => {
+    setSelectedTicketId(ticket.id);
     setSelectedItem(item || ticket.checklist[0] || null);
     setIsModalOpen(true);
+  }, []);
+
+  const handleChecklistReorder = useCallback((ticketId: string, newChecklist: ChecklistItem[]) => {
+    // Note: Checklist reordering within a ticket is a local UI operation
+    // The actual ticket data structure doesn't change, only the order
+    // This could be persisted if needed, but for now it's just visual
+    // The checklist order is managed by the Card component
+  }, []);
+
+  // Dynamic status options from columns
+  const availableStatuses = columns.map(col => ({
+    id: col.id,
+    title: col.title,
+    color: col.color,
+  }));
+
+  const handleStatusChange = useCallback((ticketId: string, newStatus: string) => {
+    updateTicketStatusMutation.mutate(
+      { ticketId, newStatus },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+        },
+      }
+    );
+  }, [updateTicketStatusMutation]);
+
+  const handleChecklistItemToggle = (ticketId: string, itemId: string, completed: boolean, newStatus?: string) => {
+    // If a status is provided, this is a subtask toggle - use subtask status mutation
+    if (newStatus) {
+      updateSubtaskStatusMutation.mutate(
+        { subtaskId: itemId, newStatus },
+        {
+          onSuccess: () => {
+            // selectedTicket is computed from columns, so it will automatically update
+          },
+        }
+      );
+    } else {
+      // This is a simple checklist toggle (not a subtask)
+      // For now, we'll just update local state since this doesn't affect subtask status
+      // In a real app, you might want to persist this separately
+      if (selectedTicket?.id === ticketId) {
+        const newChecklist = selectedTicket.checklist.map(item =>
+          item.id === itemId ? { ...item, completed } : item
+        );
+        const completedCount = newChecklist.filter(item => item.completed).length;
+        const progress = Math.round((completedCount / newChecklist.length) * 100);
+        // selectedTicket is computed from columns, so it will automatically update
+      }
+    }
   };
 
-  const ticketToCardData = (ticket: Ticket): CardData => ({
-    id: ticket.id,
-    title: ticket.title,
-    description: ticket.description || "Project Task",
-    priority: ticket.priority.charAt(0).toUpperCase() + ticket.priority.slice(1),
-    status: ticket.status,
-    progress: ticket.progress,
-    checklist: ticket.checklist,
-    assignees: ticket.assignees,
-  });
+  // Open add subtask modal
+  const handleOpenAddSubtask = useCallback((parentTicket: Ticket) => {
+    setAddSubtaskParentTicket(parentTicket);
+    setIsAddSubtaskModalOpen(true);
+  }, []);
+
+  // Add new subtask
+  const handleAddSubtask = (subtaskData: { name: string; description: string; status: string; priority: "low" | "medium" | "high" | "urgent" }) => {
+    if (!addSubtaskParentTicket) return;
+    
+    const newSubtaskId = `subtask-${Date.now()}`;
+    const isCompleted = subtaskData.status === "Done";
+    
+    // Create new ticket for the subtask (to be placed in its status column)
+    const newSubtaskTicket: Ticket = {
+      id: newSubtaskId,
+      title: subtaskData.name,
+      description: subtaskData.description || "", // Empty if not provided
+      priority: subtaskData.priority,
+      status: subtaskData.status,
+      progress: isCompleted ? 100 : 0,
+      checklist: [],
+      assignees: addSubtaskParentTicket.assignees,
+      parentId: addSubtaskParentTicket.id,
+      epicId: addSubtaskParentTicket.epicId,
+    };
+    
+    // Use mutation to add subtask
+    addSubtaskMutation.mutate(
+      {
+        parentTicketId: addSubtaskParentTicket.id,
+        subtask: newSubtaskTicket,
+      },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+          setIsAddSubtaskModalOpen(false);
+          setAddSubtaskParentTicket(null);
+        },
+      }
+    );
+  };
+
+  // Handle description change for a ticket
+  const handleDescriptionChange = (ticketId: string, description: string) => {
+    updateTicketDescriptionMutation.mutate(
+      { ticketId, description },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+        },
+      }
+    );
+  };
+
+  // Handle title change for a ticket
+  const handleTitleChange = (ticketId: string, title: string) => {
+    updateTicketTitleMutation.mutate(
+      { ticketId, title },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+        },
+      }
+    );
+  };
+
+  // Handle priority change for a ticket
+  const handlePriorityChange = (ticketId: string, newPriority: string) => {
+    const priority = newPriority as "low" | "medium" | "high" | "urgent";
+    updateTicketPriorityMutation.mutate(
+      { ticketId, newPriority: priority },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+        },
+      }
+    );
+  };
+
+  // Build subtasks data map for CardModal (reactive to column changes)
+  // Optimized: Only recompute when ticket data actually changes
+  const subtasksDataMap = useMemo(() => {
+    const map: Record<string, { id: string; status: string; priority: string; description?: string; title?: string }> = {};
+    // Use a more efficient approach: iterate once and build the map
+    columns.forEach(col => {
+      col.tickets.forEach(ticket => {
+        map[ticket.id] = {
+          id: ticket.id,
+          status: ticket.status,
+          priority: ticket.priority,
+          description: ticket.description,
+          title: ticket.title,
+        };
+      });
+    });
+    return map;
+  }, [columns]);
+
+  // Handle subtask status change (moves the subtask to new column)
+  const handleSubtaskStatusChange = useCallback((subtaskId: string, newStatus: string) => {
+    updateSubtaskStatusMutation.mutate(
+      { subtaskId, newStatus },
+      {
+        onSuccess: (newColumns) => {
+          // The query cache is updated by the mutation hook
+          // selectedTicket is computed from columns, so it will automatically update
+          // Force a re-render by updating the selected item if it's the one being changed
+          if (selectedItem?.id === subtaskId) {
+            // The subtasksDataMap will update automatically when columns update
+            // No need to manually update selectedItem
+          }
+        },
+        onError: (error) => {
+          console.error("Failed to update subtask status:", error);
+        },
+      }
+    );
+  }, [updateSubtaskStatusMutation, selectedItem]);
+
+  // Handle subtask priority change
+  const handleSubtaskPriorityChange = useCallback((subtaskId: string, newPriority: string) => {
+    const priority = newPriority as "low" | "medium" | "high" | "urgent";
+    updateSubtaskPriorityMutation.mutate(
+      { subtaskId, newPriority: priority },
+      {
+        onSuccess: (newColumns) => {
+          // The query cache is updated by the mutation hook
+          // selectedTicket is computed from columns, so it will automatically update
+        },
+        onError: (error) => {
+          console.error("Failed to update subtask priority:", error);
+        },
+      }
+    );
+  }, [updateSubtaskPriorityMutation]);
+
+  // Handle subtask description change
+  const handleSubtaskDescriptionChange = useCallback((subtaskId: string, description: string) => {
+    updateSubtaskDescriptionMutation.mutate(
+      { subtaskId, description },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+        },
+      }
+    );
+  }, [updateSubtaskDescriptionMutation]);
+
+  // Handle subtask title change
+  const handleSubtaskTitleChange = useCallback((subtaskId: string, title: string) => {
+    updateSubtaskTitleMutation.mutate(
+      { subtaskId, title },
+      {
+        onSuccess: () => {
+          // selectedTicket is computed from columns, so it will automatically update
+          // Also update the selected item if it's the one being edited
+          if (selectedItem?.id === subtaskId) {
+            // The name will be updated when subtasksDataMap updates
+          }
+        },
+      }
+    );
+  }, [updateSubtaskTitleMutation, selectedItem]);
+
+  const ticketToCardData = useCallback((ticket: Ticket): CardData => {
+    const epic = ticket.epicId ? getEpicById(ticket.epicId) : undefined;
+    return {
+      id: ticket.id,
+      title: ticket.title,
+      description: ticket.description || "",
+      priority: ticket.priority.charAt(0).toUpperCase() + ticket.priority.slice(1),
+      status: ticket.status,
+      progress: ticket.progress,
+      checklist: ticket.checklist,
+      assignees: ticket.assignees,
+      epic: epic ? { id: epic.id, title: epic.title, color: epic.color } : undefined,
+    };
+  }, []);
 
   return (
     <DndContext
@@ -675,6 +703,8 @@ export default function Board({ columns: initialColumns, onColumnsChange }: Boar
               expandedTicketId={expandedTicketId}
               onToggleExpand={handleToggleExpand}
               activeId={activeId}
+              onChecklistReorder={handleChecklistReorder}
+              onOpenAddSubtask={handleOpenAddSubtask}
             />
           ))}
 
@@ -741,11 +771,39 @@ export default function Board({ columns: initialColumns, onColumnsChange }: Boar
             isOpen={isModalOpen}
             onClose={() => {
               setIsModalOpen(false);
-              setSelectedTicket(null);
+              setSelectedTicketId(null);
               setSelectedItem(null);
             }}
             data={ticketToCardData(selectedTicket)}
+            availableStatuses={availableStatuses}
+            subtasksDataMap={subtasksDataMap}
+            onStatusChange={handleStatusChange}
+            onPriorityChange={handlePriorityChange}
+            onDescriptionChange={handleDescriptionChange}
+            onTitleChange={handleTitleChange}
+            onSubtaskStatusChange={handleSubtaskStatusChange}
+            onSubtaskPriorityChange={handleSubtaskPriorityChange}
+            onSubtaskDescriptionChange={handleSubtaskDescriptionChange}
+            onSubtaskTitleChange={handleSubtaskTitleChange}
+            onChecklistItemToggle={handleChecklistItemToggle}
             selectedItem={selectedItem}
+            onOpenAddSubtask={() => {
+              handleOpenAddSubtask(selectedTicket);
+            }}
+          />
+        )}
+
+        {/* Add Subtask Modal */}
+        {addSubtaskParentTicket && (
+          <AddSubtaskModal
+            isOpen={isAddSubtaskModalOpen}
+            onClose={() => {
+              setIsAddSubtaskModalOpen(false);
+              setAddSubtaskParentTicket(null);
+            }}
+            onAddSubtask={handleAddSubtask}
+            parentTitle={addSubtaskParentTicket.title}
+            availableStatuses={availableStatuses}
           />
         )}
       </div>

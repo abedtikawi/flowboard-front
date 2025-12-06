@@ -1,14 +1,130 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import Sidebar from "./components/Sidebar";
-import Board from "./components/Board";
-import { boardColumns } from "./data/boardData";
+import Board, { Ticket } from "./components/Board";
+import NewModal from "./components/NewModal";
+import CreateNewTaskModal, { NewTaskData, SubTask } from "./components/CreateNewTaskModal";
+import { assignees } from "./data/boardData";
+import { useColumns, useCreateTicket } from "./hooks/useBoard";
 
 type ViewMode = "cards" | "board";
 
 export default function Home() {
   const [viewMode, setViewMode] = useState<ViewMode>("board");
+  const [isNewModalOpen, setIsNewModalOpen] = useState(false);
+  const [isCreateTaskModalOpen, setIsCreateTaskModalOpen] = useState(false);
+  
+  // Use TanStack Query to fetch columns
+  const { data: columns = [], isLoading } = useColumns();
+  const createTicketMutation = useCreateTicket();
+
+  // Get available statuses from columns
+  const availableStatuses = columns.map(col => col.title);
+
+  // Handle Escape key to close modals
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (isCreateTaskModalOpen) {
+          setIsCreateTaskModalOpen(false);
+        } else if (isNewModalOpen) {
+          setIsNewModalOpen(false);
+        }
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [isNewModalOpen, isCreateTaskModalOpen]);
+
+  const handleOpenCreateTask = () => {
+    setIsNewModalOpen(false);
+    setIsCreateTaskModalOpen(true);
+  };
+
+  const handleBackToNewModal = () => {
+    setIsCreateTaskModalOpen(false);
+    setIsNewModalOpen(true);
+  };
+
+  const handleCreateTask = (taskData: NewTaskData) => {
+    const parentTicketId = `ticket-${Date.now()}`;
+    const subTicketIds = taskData.subTasks.map(st => st.id);
+    
+    // Convert collaborators to ticket assignees format
+    const ticketAssignees = taskData.collaborators.length > 0 
+      ? taskData.collaborators.map(c => ({
+          id: c.id,
+          initials: c.initials,
+          name: c.name,
+          color: c.color,
+          comments: c.comments || 0,
+        }))
+      : [assignees.john]; // Default to John if no collaborators selected
+    
+    // Create the parent ticket
+    const parentTicket: Ticket = {
+      id: parentTicketId,
+      title: taskData.title,
+      description: taskData.description,
+      priority: taskData.priority as "low" | "medium" | "high" | "urgent",
+      status: "To Do", // Parent always starts in To Do
+      progress: calculateProgress(taskData.subTasks),
+      checklist: taskData.subTasks.map(st => ({
+        id: st.id,
+        name: st.name,
+        completed: st.status === "Done",
+      })),
+      assignees: ticketAssignees,
+      subTicketIds: subTicketIds.length > 0 ? subTicketIds : undefined,
+      epicId: taskData.epicId || undefined,
+    };
+
+    // Create subtasks as separate tickets
+    const subTickets: Ticket[] = taskData.subTasks.map(st => ({
+      id: st.id,
+      title: st.name,
+      description: `Subtask of: ${taskData.title}`,
+      priority: taskData.priority as "low" | "medium" | "high" | "urgent",
+      status: st.status,
+      progress: st.status === "Done" ? 100 : 0,
+      checklist: [],
+      assignees: ticketAssignees, // Same assignees as parent
+      parentId: parentTicketId,
+      epicId: taskData.epicId || undefined,
+    }));
+
+    // Use TanStack Query mutation to create ticket
+    createTicketMutation.mutate(
+      { ticket: parentTicket, subTickets },
+      {
+        onSuccess: () => {
+          setIsCreateTaskModalOpen(false);
+        },
+        onError: (error) => {
+          console.error("Failed to create task:", error);
+        },
+      }
+    );
+  };
+
+  // Calculate progress based on subtask completion
+  const calculateProgress = (subTasks: SubTask[]): number => {
+    if (subTasks.length === 0) return 0;
+    const completed = subTasks.filter(st => st.status === "Done").length;
+    return Math.round((completed / subTasks.length) * 100);
+  };
+
+  if (isLoading) {
+    return (
+      <div className="flex min-h-screen bg-gray-50 items-center justify-center">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600 mx-auto mb-4"></div>
+          <p className="text-gray-500">Loading board...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen bg-gray-50">
@@ -67,7 +183,10 @@ export default function Home() {
                 </svg>
                 Filter
               </button>
-              <button className="flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors shadow-sm">
+              <button 
+                onClick={() => setIsNewModalOpen(true)}
+                className="flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors shadow-sm"
+              >
                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="2" stroke="currentColor" className="size-4">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
                 </svg>
@@ -86,10 +205,26 @@ export default function Home() {
               </p>
             </div>
           ) : (
-            <Board columns={boardColumns} />
+            <Board />
           )}
         </div>
       </main>
+
+      {/* New Modal (Options Grid) */}
+      <NewModal
+        isOpen={isNewModalOpen}
+        onClose={() => setIsNewModalOpen(false)}
+        onCreateTask={handleOpenCreateTask}
+      />
+
+      {/* Create New Task Modal */}
+      <CreateNewTaskModal
+        isOpen={isCreateTaskModalOpen}
+        onClose={() => setIsCreateTaskModalOpen(false)}
+        onBack={handleBackToNewModal}
+        onCreateTask={handleCreateTask}
+        availableStatuses={availableStatuses}
+      />
     </div>
   );
 }
